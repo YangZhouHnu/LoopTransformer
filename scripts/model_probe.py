@@ -3,7 +3,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from tqdm import tqdm
-import wandb
+import swanlab
 import datetime
 import uuid
 import argparse
@@ -33,10 +33,10 @@ def get_targets(xs, ys, target_mode):
     return targets
 
 
-def get_run_name(lr, loop_mode, target_mode, control_mode, wandb_name):
+def get_run_name(lr, loop_mode, target_mode, control_mode, swanlab_name):
     now = datetime.datetime.now().strftime('%m%d%H%M%S')
     run_uuid = str(uuid.uuid4())[:4]
-    dir_path = f'./results2/model_probe/{now}_{loop_mode}_lr={lr}_target={target_mode}_control={control_mode}_{run_uuid}_{wandb_name}'
+    dir_path = f'./results2/model_probe/{now}_{loop_mode}_lr={lr}_target={target_mode}_control={control_mode}_{run_uuid}_{swanlab_name}'
     if not os.path.exists(dir_path):
         os.makedirs(dir_path)
     state_path = dir_path + '/state_dict.pt'
@@ -77,12 +77,13 @@ def trainer(args, model, p_model, optim, state_path, n_layer, sample_size, n_poi
         # test
         if i % 100:
             point_wise_tags = list(range(n_layer + 1)) if n_loops == 0 else list(range(n_loops + 1))
-            wandb.log(
+            swanlab.log(
                 {
                     "overall_loss": p_loss.mean().detach().item(),
-                    "pointwise/loss": dict(
-                        zip(point_wise_tags, p_loss.mean(0).detach().data)
-                    ),
+                    **{
+                        f"pointwise/loss/{point}": point_loss
+                        for point, point_loss in zip(point_wise_tags, p_loss.mean(0).detach().cpu().tolist())
+                    },
                 },
                 step=i,
             )
@@ -93,7 +94,7 @@ def trainer(args, model, p_model, optim, state_path, n_layer, sample_size, n_poi
                 "train_step": i,
             }
             torch.save(training_state, state_path)
-    wandb.finish()
+    swanlab.finish()
 
 
 def main():
@@ -104,7 +105,7 @@ def main():
     parser.add_argument('--lr', type=float, default=0.001)
     parser.add_argument('--target-mode', type=str, default='grad')
     parser.add_argument('--control-exp', type=bool, default=False)
-    parser.add_argument('--wandb-name', type=str, default=None)
+    parser.add_argument('--swanlab-name', type=str, default=None)
     args = parser.parse_args()
 
     sample_size = 1280
@@ -121,11 +122,11 @@ def main():
         raise NotImplementedError
 
     # for unlooped
-    state_path, dir_path = get_run_name(args.lr, 'unloop', args.target_mode, args.control_exp, args.wandb_name)
-    wandb.init(
-        dir=dir_path,
+    state_path, dir_path = get_run_name(args.lr, 'unloop', args.target_mode, args.control_exp, args.swanlab_name)
+    swanlab.init(
+        logdir=os.path.join(dir_path, 'swanlog'),
         project='loop_probe',
-        name='{}_unloop_lr={}_target={}_control={}'.format(args.wandb_name, args.lr, args.target_mode, args.control_exp),
+        experiment_name='{}_unloop_lr={}_target={}_control={}'.format(args.swanlab_name, args.lr, args.target_mode, args.control_exp),
     )
 
     result_dir = './results2/linear_regression_baseline'
@@ -154,12 +155,11 @@ def main():
 
 
     # for looped
-    state_path, dir_path = get_run_name(args.lr, 'loop', args.target_mode, args.control_exp, args.wandb_name)
-    wandb.init(
-        dir=dir_path,
+    state_path, dir_path = get_run_name(args.lr, 'loop', args.target_mode, args.control_exp, args.swanlab_name)
+    swanlab.init(
+        logdir=os.path.join(dir_path, 'swanlog'),
         project='loop_probe',
-        name='{}_loop_lr={}_target={}_control={}'.format(args.wandb_name, args.lr, args.target_mode, args.control_exp),
-        resume=True,
+        experiment_name='{}_loop_lr={}_target={}_control={}'.format(args.swanlab_name, args.lr, args.target_mode, args.control_exp),
     )
 
     result_dir = './results2/linear_regression_loop'

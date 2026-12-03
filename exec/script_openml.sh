@@ -6,7 +6,7 @@
 #for test_id in 0 1 2 3 4 5 6 7 8 9
 #do
 #  python scripts/train_openml.py --config configs/openml/base.yaml \
-#      --wandb.name "openml_baseline_test_id_{$test_id}" \
+#      --swanlab.name "openml_baseline_test_id_{$test_id}" \
 #      --gpu.n_gpu 1 \
 #      --training.batch_size 40 \
 #      --training.train_steps 100000 \
@@ -19,7 +19,7 @@
 #for test_id in 0 1 2 3 4 5 6 7 8 9
 #do
 #  python scripts/train_openml.py --config configs/openml/base_loop.yaml \
-#      --wandb.name "openml_loop_test_id_{$test_id}" \
+#      --swanlab.name "openml_loop_test_id_{$test_id}" \
 #      --model.n_layer 1 \
 #      --training.curriculum.loops.start $T \
 #      --training.curriculum.loops.end $b \

@@ -14,11 +14,11 @@ from curriculum import Curriculum
 from schema import schema
 from models import build_model
 from tasks import get_task_sampler
-from main_utils import init_device, get_run_id, load_pretrained_model
+from main_utils import init_device, get_run_id, load_pretrained_model, init_swanlab
 # from eval import get_run_metrics
 
 
-import wandb
+import swanlab
 
 torch.backends.cudnn.benchmark = True
 NUM_POINTS = 41
@@ -157,15 +157,7 @@ def main(args, device):
     test_dataset_id = dataset_id[idx_id]
     train_dataset_ids.remove(test_dataset_id)
 
-    wandb.init(
-        dir=args.out_dir,
-        project=args.wandb.project,
-        config=args.__dict__,
-        notes=args.wandb.notes,
-        name=args.wandb.name,
-        mode="disabled" if args.debug_mode else "online",
-        resume=True,
-    )
+    init_swanlab(args)
 
     pbar = tqdm(range(starting_step, args.training.train_steps))
     for i in pbar:
@@ -176,13 +168,13 @@ def main(args, device):
         train_loss, _ = train_step(args, curriculum, model, xs, ys, optimizer, ctx, scaler)
 
         # EVALUATION ======================================
-        if i % args.wandb.log_every_steps == 0:
+        if i % args.swanlab.log_every_steps == 0:
             with torch.no_grad():
                 xs, ys = get_batch(args, test_dataset_id, openml_datasets_test, device)
                 _, acc = train_step(args, curriculum, model, xs, ys, optimizer, ctx, scaler, eval=True)
-            wandb.log(
+            swanlab.log(
                 {
-                    "train_loss": train_loss.detach(),
+                    "train_loss": train_loss.detach().mean().item(),
                     "test_acc": acc,
                     "loop_times": curriculum.n_loops,
                     "lr": optimizer.param_groups[0]['lr'],
@@ -206,7 +198,7 @@ def main(args, device):
             torch.save({'model': model.state_dict()},
                        os.path.join(args.out_dir, f"model_{i}.pt"))
 
-    wandb.finish()
+    swanlab.finish()
 
 
 if __name__ == "__main__":
@@ -228,7 +220,7 @@ if __name__ == "__main__":
         os.makedirs(out_dir)
     args.out_dir = out_dir
     # add a timestamp here, if resumed, this will be the resumed time
-    args.wandb['timestamp'] = datetime.datetime.now().strftime("%m/%d/%Y, %H:%M:%S")
+    args.swanlab['timestamp'] = datetime.datetime.now().strftime("%m/%d/%Y, %H:%M:%S")
 
     with open(os.path.join(out_dir, "config.yaml"), "w") as yaml_file:
         yaml.dump(args.__dict__, yaml_file, default_flow_style=False)

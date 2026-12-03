@@ -101,6 +101,21 @@ def load_pretrained_model(args, model, optimizer, curriculum, device):
 
 def get_run_id(args):
     now = datetime.datetime.now().strftime('%m%d%H%M%S')
-    run_id = "{}-{}-".format(now, args.wandb.name) + str(uuid.uuid4())[:4]
+    run_id = "{}-{}-".format(now, args.swanlab.name) + str(uuid.uuid4())[:4]
     return run_id
+
+
+def init_swanlab(args):
+    import swanlab
+
+    swanlab.init(
+        logdir=os.path.join(args.out_dir, "swanlog"),
+        project=args.swanlab.project,
+        config=args.__dict__,
+        description=args.swanlab.notes,
+        experiment_name=args.swanlab.name,
+        mode="disabled" if args.debug_mode else None,
+        id=uuid.uuid5(uuid.NAMESPACE_URL, os.path.abspath(args.out_dir)).hex,
+        resume="allow",
+    )
 

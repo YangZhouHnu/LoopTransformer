@@ -9,7 +9,7 @@ T=15
 #    --training.curriculum.loops.start $T \
 #    --training.curriculum.loops.end $b \
 #    --training.n_loop_window $T \
-#    --wandb.name "LR_loop_L1_ends{$b}_T{$T}" \
+#    --swanlab.name "LR_loop_L1_ends{$b}_T{$T}" \
 #    --gpu.n_gpu $n_gpu
 
 # Sparse Linear Regression  ############################################################################################
@@ -20,7 +20,7 @@ T=10
 #    --training.curriculum.loops.start $T \
 #    --training.curriculum.loops.end $b \
 #    --training.n_loop_window $T \
-#    --wandb.name "SparseLR_loop_L1_ends{$b}_T{$T}" \
+#    --swanlab.name "SparseLR_loop_L1_ends{$b}_T{$T}" \
 #    --gpu.n_gpu $n_gpu
 
 # Decision Tree ########################################################################################################
@@ -31,7 +31,7 @@ T=15
 #    --training.curriculum.loops.start $T \
 #    --training.curriculum.loops.end $b \
 #    --training.n_loop_window $T \
-#    --wandb.name "DT_loop_L1_ends{$b}_T{$T}" \
+#    --swanlab.name "DT_loop_L1_ends{$b}_T{$T}" \
 #    --gpu.n_gpu $n_gpu
 
 # ReLU2NN  #############################################################################################################
@@ -42,5 +42,5 @@ T=5
 #    --training.curriculum.loops.start $T \
 #    --training.curriculum.loops.end $b \
 #    --training.n_loop_window $T \
-#    --wandb.name "relu2nn_loop_L1_ends{$b}_T{$T}" \
+#    --swanlab.name "relu2nn_loop_L1_ends{$b}_T{$T}" \
 #    --gpu.n_gpu $n_gpu

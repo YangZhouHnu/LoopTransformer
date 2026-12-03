@@ -1,4 +1,4 @@
-wandb:
+swanlab:
     project: Lets_Loop2
     notes:
     log_every_steps: 100

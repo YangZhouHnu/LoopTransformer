@@ -66,7 +66,7 @@ training_schema = {
     "test_idx": merge(tinteger, default(-1)),  # openML dataset
 }
 
-wandb_schema = {
+swanlab_schema = {
     "project": merge(tstring, default("ICL-breakdown")),
     "notes": merge(tstring, default("")),
     "name": merge(tstring, nullable, default(None)),
@@ -79,6 +79,6 @@ schema = {
     "gpu": stdict(gpu_schema),
     "model": stdict(model_schema),
     "training": stdict(training_schema),
-    "wandb": stdict(wandb_schema),
+    "swanlab": stdict(swanlab_schema),
     "debug_mode": merge(tboolean, default(False)),
 }

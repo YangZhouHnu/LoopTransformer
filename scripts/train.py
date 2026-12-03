@@ -10,11 +10,11 @@ from curriculum import Curriculum
 from schema import schema
 from models import build_model
 from tasks import get_task_sampler
-from main_utils import init_device, get_run_id, load_pretrained_model
+from main_utils import init_device, get_run_id, load_pretrained_model, init_swanlab
 # from eval import get_run_metrics
 
 
-import wandb
+import swanlab
 
 torch.backends.cudnn.benchmark = True
 
@@ -74,7 +74,7 @@ def train_step(args, curriculum, model, xs, ys, optimizer, ctx, scaler):
 
 def main(args, device):
     # TORCH 2.0 ZONE ###############################
-    torch.set_float32_matmul_precision('highest')
+    # torch.set_float32_matmul_precision('highest')
     torch.backends.cuda.matmul.allow_tf32 = True  # allow tf32 on matmul
     torch.backends.cudnn.allow_tf32 = True  # allow tf32 on cudnn
     dtype = 'float16'  # 'bfloat16', 'float32'
@@ -84,15 +84,7 @@ def main(args, device):
     else:
         ctx = None
     ################################################
-    wandb.init(
-        dir=args.out_dir,
-        project=args.wandb.project,
-        config=args.__dict__,
-        notes=args.wandb.notes,
-        name=args.wandb.name,
-        mode="disabled" if args.debug_mode else "online",
-        resume=True,
-    )
+    init_swanlab(args)
 
     torch.manual_seed(args.training.seed)
     model = build_model(args.model)
@@ -153,7 +145,7 @@ def main(args, device):
 
         # EVALUATION ======================================
         point_wise_tags = list(range(curriculum.n_points))  # [0, 1, 2, ..., n-1]
-        if i % args.wandb.log_every_steps == 0:
+        if i % args.swanlab.log_every_steps == 0:
             point_wise_loss = (output - ys).square().mean(dim=0)  # [n,]
             if args.training.use_fixed_dataset:
                 # eval
@@ -170,15 +162,19 @@ def main(args, device):
                             raise NotImplementedError
                         point_wise_loss = (output - ys).square().mean(dim=0)
                         loss = point_wise_loss.mean()
-            wandb.log(
+            swanlab.log(
                 {
-                    "overall_loss": loss,
+                    "overall_loss": loss.item(),
                     "loop_times": curriculum.n_loops,
-                    "grad_norm/layerwise": grad_norm_dict,
+                    **{
+                        f"grad_norm/layerwise/{name}": norm.item()
+                        for name, norm in grad_norm_dict.items()
+                    },
                     "grad_norm": total_norm,
-                    "pointwise/loss": dict(
-                        zip(point_wise_tags, point_wise_loss.detach().cpu().numpy())
-                    ),
+                    **{
+                        f"pointwise/loss/{point}": point_loss
+                        for point, point_loss in zip(point_wise_tags, point_wise_loss.detach().cpu().tolist())
+                    },
                     "n_points": curriculum.n_points,
                     "n_dims": curriculum.n_dims_truncated,
                     "lr": optimizer.param_groups[0]['lr'],
@@ -224,7 +220,7 @@ if __name__ == "__main__":
         os.makedirs(out_dir)
     args.out_dir = out_dir
     # add a timestamp here, if resumed, this will be the resumed time
-    args.wandb['timestamp'] = datetime.datetime.now().strftime("%m/%d/%Y, %H:%M:%S")
+    args.swanlab['timestamp'] = datetime.datetime.now().strftime("%m/%d/%Y, %H:%M:%S")
 
     with open(os.path.join(out_dir, "config.yaml"), "w") as yaml_file:
         yaml.dump(args.__dict__, yaml_file, default_flow_style=False)
