@@ -166,15 +166,7 @@ def main(args, device):
                 {
                     "overall_loss": loss.item(),
                     "loop_times": curriculum.n_loops,
-                    **{
-                        f"grad_norm/layerwise/{name}": norm.item()
-                        for name, norm in grad_norm_dict.items()
-                    },
                     "grad_norm": total_norm,
-                    **{
-                        f"pointwise/loss/{point}": point_loss
-                        for point, point_loss in zip(point_wise_tags, point_wise_loss.detach().cpu().tolist())
-                    },
                     "n_points": curriculum.n_points,
                     "n_dims": curriculum.n_dims_truncated,
                     "lr": optimizer.param_groups[0]['lr'],

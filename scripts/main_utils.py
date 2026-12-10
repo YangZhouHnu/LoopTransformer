@@ -114,7 +114,7 @@ def init_swanlab(args):
         config=args.__dict__,
         description=args.swanlab.notes,
         experiment_name=args.swanlab.name,
-        mode="disabled" if args.debug_mode else None,
+        mode="disabled" if args.debug_mode else "local",
         id=uuid.uuid5(uuid.NAMESPACE_URL, os.path.abspath(args.out_dir)).hex,
         resume="allow",
     )

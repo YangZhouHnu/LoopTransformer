@@ -27,4 +27,5 @@ dependencies:
     - quinine==0.3.0
     - tqdm==4.64.0
     - swanlab==0.7.20
+    - "swanlab[dashboard]==0.7.20"
     - ipdb==0.13.13
