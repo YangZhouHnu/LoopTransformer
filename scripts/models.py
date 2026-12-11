@@ -67,8 +67,6 @@ class TransformerModel(nn.Module):
         elif self._pred_type == 'classification':
             self._read_out = nn.Linear(n_embd, MAX_NUM_CLASS)  # NOTE: hard-code
 
-        self.print_flag = False
-
     def _combine(self, xs_b, ys_b):
         """
         :param xs_b: shape [B, n, d_in]
@@ -124,8 +122,6 @@ class TransformerModelTying(TransformerModel):
         self.configuration.n_layer = 1
 
         self._backbone = GPT2Model(self.configuration)
-
-        self.print_flag = False
 
     def f(self, output):
         f_output = self._backbone(inputs_embeds=output)  # [B, 2n + 1, d]
@@ -201,8 +197,5 @@ class TransformerModelLooped(TransformerModel):
                 else:
                     raise NotImplementedError
                 pred_list.append(y)
-            if not self.print_flag:
-                print(idx)
-                self.print_flag = True
-
+                
         return pred_list
