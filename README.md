@@ -46,45 +46,55 @@ zip -r looped_transformer.zip looped_transformer \
     -x "looped_transformer/results2/*" \
        "looped_transformer/results2"
 ```
-- Install conda.
+- Delete the original file.
 ```
-# 1. 安装 Miniconda
+!rm -rf /kaggle/working/looped_transformer
+```
+- Install the environment.
+```
+# 1. Install Miniconda
 !wget -q https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh \
     -O /kaggle/working/miniconda.sh
 
 !bash /kaggle/working/miniconda.sh -b -p /kaggle/working/miniconda3
 
-# 2. 检查 Conda
-!/kaggle/working/miniconda3/bin/conda --version
-```
-- Install the environment.
-```
-!/kaggle/working/miniconda3/bin/conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/main
+# 2. Accept Anaconda Terms of Service
+!/kaggle/working/miniconda3/bin/conda tos accept \
+    --override-channels --channel https://repo.anaconda.com/pkgs/main
 
-!/kaggle/working/miniconda3/bin/conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/r
+!/kaggle/working/miniconda3/bin/conda tos accept \
+    --override-channels --channel https://repo.anaconda.com/pkgs/r
 
+# 3. Create Conda environment
 !/kaggle/working/miniconda3/bin/conda env create \
     -n looped_transformer \
     -f /kaggle/input/datasets/parkerryan01/lptf-code3/looped_transformer/environment.yml
-```
-- Copy the code and move it to the working area.
-```
+
+# 4. Copy project code
 !mkdir -p /kaggle/working/looped_transformer
 
 !cp -r /kaggle/input/datasets/parkerryan01/lptf-code3/looped_transformer/. \
     /kaggle/working/looped_transformer/
 
 %cd /kaggle/working/looped_transformer
-```
-- Turn on swanlab.
-```
-!/kaggle/working/miniconda3/bin/conda run -n looped_transformer python -m pip install "swanlab[dashboard]==0.7.20"
 
-!/kaggle/working/miniconda3/bin/conda run --no-capture-output -n looped_transformer swanlab login
+# 5. Fix shell script line endings
+!sed -i 's/\r$//' exec/script_baseline.sh
+!sed -i 's/\r$//' exec/script_loop.sh
+
+# 6. Start Baseline training
+!PYTHONUNBUFFERED=1 /kaggle/working/miniconda3/bin/conda run --no-capture-output \
+    -n looped_transformer bash exec/script_baseline.sh
 ```
-- Run the command.
+
+- Zip the output.
 ```
-!PYTHONUNBUFFERED=1 /kaggle/working/miniconda3/bin/conda run --no-capture-output -n looped_transformer bash /kaggle/working/looped_transformer/exec/script_baseline.sh
+!cd /kaggle/working/looped_transformer/results2 && \
+zip -r /kaggle/working/relu_2nn_baseline.zip relu_2nn_baseline
+```
+- Watch the loss by swanlab.
+```
+swanlab watch -l "results2/relu_2nn_baseline/1212073758-ReLU2NN_baseline_DDP-319b/swanlog"
 ```
 ## Git
 - commit the codes.

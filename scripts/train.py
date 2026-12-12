@@ -1,9 +1,14 @@
 import os
 import datetime
+import random
 
 from quinine import QuinineArgumentParser
 from tqdm import tqdm
 import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel
+from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
 import yaml
 
 from curriculum import Curriculum
@@ -73,6 +78,13 @@ def train_step(args, curriculum, model, xs, ys, optimizer, ctx, scaler):
 
 
 def main(args, device):
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    world_size = dist.get_world_size() if dist.is_initialized() else 1
+    is_main = rank == 0
+    batch_size, remainder = divmod(args.training.batch_size, world_size)
+    if remainder or batch_size < 1:
+        raise ValueError("training.batch_size must be a positive multiple of WORLD_SIZE")
+
     # TORCH 2.0 ZONE ###############################
     # torch.set_float32_matmul_precision('highest')
     torch.backends.cuda.matmul.allow_tf32 = True  # allow tf32 on matmul
@@ -84,7 +96,8 @@ def main(args, device):
     else:
         ctx = None
     ################################################
-    init_swanlab(args)
+    if is_main:
+        init_swanlab(args)
 
     torch.manual_seed(args.training.seed)
     model = build_model(args.model)
@@ -102,8 +115,19 @@ def main(args, device):
     args, model, optimizer, curriculum, state_path, starting_step = load_pretrained_model(
         args, model, optimizer, curriculum, device)
 
+    train_model = model
+    if world_size > 1:
+        device_ids = [device.index] if device.type == "cuda" else None
+        train_model = DistributedDataParallel(model, device_ids=device_ids)
+
+    train_sampler = None
     if args.training.use_fixed_dataset:
         from main_utils import gen_dataloader
+        if world_size > 1:
+            # Build identical datasets before sharding them across ranks.
+            torch.manual_seed(args.training.seed)
+            random.seed(args.training.seed)
+
         task_sampler = get_task_sampler(
             task_name=args.training.task_name,
             batch_size=args.training.batch_size,
@@ -115,22 +139,35 @@ def main(args, device):
         )
         train_loader = gen_dataloader(task_sampler, args.training.train_size,
                                       args.training.batch_size)
+        if world_size > 1:
+            train_sampler = DistributedSampler(train_loader.dataset, seed=args.training.seed)
+            train_loader = DataLoader(train_loader.dataset, batch_size=batch_size, sampler=train_sampler)
         train_iter = iter(train_loader)
-        test_loader = gen_dataloader(task_sampler, args.training.test_size,
-                                     args.training.batch_size)
+        if is_main:
+            test_loader = gen_dataloader(task_sampler, args.training.test_size,
+                                         args.training.batch_size)
 
-    pbar = tqdm(range(starting_step, args.training.train_steps))
+    if world_size > 1:
+        torch.manual_seed(args.training.seed + rank)
+        random.seed(args.training.seed + rank)
+
+    epoch = 0
+    pbar = tqdm(range(starting_step, args.training.train_steps), disable=not is_main)
     for i in pbar:
         if args.training.use_fixed_dataset:
             try:
                 batch = next(train_iter)
-                xs, ys = batch['x'].to(device), batch['y'].to(device)
             except StopIteration:
+                if train_sampler is not None:
+                    epoch += 1
+                    train_sampler.set_epoch(epoch)
                 train_iter = iter(train_loader)
+                batch = next(train_iter)
+            xs, ys = batch['x'].to(device), batch['y'].to(device)
         else:
             task_sampler = get_task_sampler(
                 task_name=args.training.task_name,
-                batch_size=args.training.batch_size,
+                batch_size=batch_size,
                 n_points=curriculum.n_points,
                 n_dims=args.model.n_dims,
                 n_dims_truncated=curriculum.n_dims_truncated,
@@ -141,19 +178,20 @@ def main(args, device):
             real_task = task_sampler()
             xs, ys = real_task.xs.float(), real_task.ys.float()
 
-        loss, output, total_norm, grad_norm_dict = train_step(args, curriculum, model, xs, ys, optimizer, ctx, scaler)
+        loss, _, total_norm, _ = train_step(args, curriculum, train_model, xs, ys, optimizer, ctx, scaler)
 
-        # EVALUATION ======================================
-        point_wise_tags = list(range(curriculum.n_points))  # [0, 1, 2, ..., n-1]
-        if i % args.swanlab.log_every_steps == 0:
-            point_wise_loss = (output - ys).square().mean(dim=0)  # [n,]
+        log_step = i % args.swanlab.log_every_steps == 0
+        if log_step and world_size > 1:
+            dist.all_reduce(loss)
+            loss /= world_size
+        if log_step and is_main:
             if args.training.use_fixed_dataset:
-                # eval
+                # Evaluate the unwrapped model on rank zero.
                 with torch.no_grad():
                     for batch in test_loader:
                         xs, ys = batch['x'].to(device), batch['y'].to(device)
-                        if args.model.family in ['gpt2']:
-                            output = model(xs, ys)  # [B,]
+                        if args.model.family in ['gpt2', 'gpt2_tying']:
+                            output = model(xs, ys, add_inputs_embeds=args.training.add_inputs_embeds)
                         elif args.model.family in ['gpt2_loop']:
                             n_loops = curriculum.n_loops  # K
                             y_pred_list = model(xs, ys, 0, n_loops)
@@ -175,6 +213,8 @@ def main(args, device):
             )
 
         curriculum.update()
+        if not is_main:
+            continue
 
         pbar.set_description(f"loss {loss}")
         if i % args.training.save_every_steps == 0:
@@ -193,28 +233,55 @@ def main(args, device):
                        os.path.join(args.out_dir, f"model_{i}.pt"))
 
 
-if __name__ == "__main__":
-    parser = QuinineArgumentParser(schema=schema)
-    args = parser.parse_quinfig()
-    print(f"Running with: {args}")
+def init_training_device(args):
+    if int(os.environ.get("WORLD_SIZE", "1")) == 1:
+        return init_device(args)
 
-    device = init_device(args)
+    if args.gpu.cuda:
+        local_rank = int(os.environ["LOCAL_RANK"])
+        if local_rank >= torch.cuda.device_count():
+            raise RuntimeError(f"LOCAL_RANK {local_rank} has no visible CUDA device")
+        device = torch.device("cuda", local_rank)
+        torch.cuda.set_device(device)
+    else:
+        device = init_device(args)
+    backend = "nccl" if device.type == "cuda" and dist.is_nccl_available() else "gloo"
+    dist.init_process_group(backend=backend)
+    return device
+
+
+def prepare_run(args):
+    distributed = dist.is_initialized()
+    is_main = not distributed or dist.get_rank() == 0
 
     if args.debug_mode:
         args.out_dir = "./results/debug"
 
     run_id = args.training.resume_id
-    if run_id is None:
+    if is_main and run_id is None:
         run_id = get_run_id(args)
+    if distributed:
+        run_ids = [run_id]
+        dist.broadcast_object_list(run_ids, src=0)
+        run_id = run_ids[0]
 
-    out_dir = os.path.join(args.out_dir, run_id)
-    if not os.path.exists(out_dir):
-        os.makedirs(out_dir)
-    args.out_dir = out_dir
-    # add a timestamp here, if resumed, this will be the resumed time
-    args.swanlab['timestamp'] = datetime.datetime.now().strftime("%m/%d/%Y, %H:%M:%S")
+    args.out_dir = os.path.join(args.out_dir, run_id)
+    if is_main:
+        print(f"Running with: {args}")
+        os.makedirs(args.out_dir, exist_ok=True)
+        args.swanlab['timestamp'] = datetime.datetime.now().strftime("%m/%d/%Y, %H:%M:%S")
 
-    with open(os.path.join(out_dir, "config.yaml"), "w") as yaml_file:
-        yaml.dump(args.__dict__, yaml_file, default_flow_style=False)
+        with open(os.path.join(args.out_dir, "config.yaml"), "w") as yaml_file:
+            yaml.dump(args.__dict__, yaml_file, default_flow_style=False)
 
-    main(args, device)
+
+if __name__ == "__main__":
+    parser = QuinineArgumentParser(schema=schema)
+    args = parser.parse_quinfig()
+    device = init_training_device(args)
+    try:
+        prepare_run(args)
+        main(args, device)
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()

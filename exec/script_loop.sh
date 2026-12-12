@@ -37,10 +37,20 @@ T=15
 # ReLU2NN  #############################################################################################################
 b=12
 T=5
-python scripts/train.py --config configs/relu_2nn_regression/base_loop.yaml \
+# python scripts/train.py --config configs/relu_2nn_regression/base_loop.yaml \
+#    --model.n_layer 1 \
+#    --training.curriculum.loops.start $T \
+#    --training.curriculum.loops.end $b \
+#    --training.n_loop_window $T \
+#    --swanlab.name "relu2nn_loop_L1_ends{$b}_T{$T}" \
+#    --gpu.n_gpu $n_gpu
+
+python -m torch.distributed.run --standalone --nproc-per-node=2 scripts/train.py \
+   --config configs/relu_2nn_regression/base_loop.yaml \
+   --training.batch_size 64 \
    --model.n_layer 1 \
    --training.curriculum.loops.start $T \
    --training.curriculum.loops.end $b \
    --training.n_loop_window $T \
-   --swanlab.name "relu2nn_loop_L1_ends{$b}_T{$T}" \
+   --swanlab.name "relu2nn_loop_L1_ends{$b}_T{$T}_DDP" \
    --gpu.n_gpu $n_gpu
