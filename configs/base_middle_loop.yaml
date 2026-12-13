@@ -1,0 +1,16 @@
+inherit:
+    - base_loop.yaml
+
+model:
+    family: gpt2_middle_loop
+    n_layer: 3
+    loop_func: "z=f(x+z)"
+
+training:
+    task_name: linear_regression
+    curriculum:
+        loops:
+            start: &middle_loops 10
+            end: *middle_loops
+
+out_dir: ./results2/linear_regression_middle_loop

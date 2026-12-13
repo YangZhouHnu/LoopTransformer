@@ -21,7 +21,7 @@ n_gpu=0
 #    --swanlab.name "ReLU2NN_baseline" \
 #    --gpu.n_gpu $n_gpu
 
-python -m torch.distributed.run --standalone --nproc-per-node=2 scripts/train.py \
+python -m torch.distributed.run --standalone --nproc_per_node="${NPROC_PER_NODE:-2}" scripts/train.py \
    --config configs/relu_2nn_regression/base.yaml \
    --training.batch_size 64 \
    --swanlab.name "ReLU2NN_baseline_DDP" \

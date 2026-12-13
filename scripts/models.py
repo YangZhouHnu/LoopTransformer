@@ -14,8 +14,9 @@ def build_model(conf):
             n_head=conf.n_head,
             pred_type=conf.pred_type,
         )
-    elif conf.family == 'gpt2_loop':
-        model = TransformerModelLooped(
+    elif conf.family in ('gpt2_loop', 'gpt2_middle_loop'):
+        model_cls = TransformerModelLooped if conf.family == 'gpt2_loop' else TransformerModelMiddleLoop
+        model = model_cls(
             n_dims=conf.n_dims,
             n_positions=conf.n_positions,
             n_embd=conf.n_embd,
@@ -155,14 +156,15 @@ class TransformerModelLooped(TransformerModel):
             n_dims, n_positions, n_embd, n_layer, n_head, pred_type)
         self.loop_func = loop_func
 
-    def f(self, output, embeds):
+    def _inject(self, output, embeds):
         if self.loop_func == 'z=f(x+z)':
-            f_output = self._backbone(inputs_embeds=output + embeds)  # [B, 2n + 1, d]
+            return output + embeds
         elif self.loop_func == 'z=f(x*z)':
-            f_output = self._backbone(inputs_embeds=output * embeds)  # [B, 2n + 1, d]
-        else:
-            raise NotImplementedError
-        return f_output
+            return output * embeds
+        raise NotImplementedError(self.loop_func)
+
+    def f(self, output, embeds):
+        return self._backbone(inputs_embeds=self._inject(output, embeds))
 
     def forward(self, xs, ys, n_loop_start, n_loops):
         """
@@ -199,3 +201,33 @@ class TransformerModelLooped(TransformerModel):
                 pred_list.append(y)
                 
         return pred_list
+
+
+class TransformerModelMiddleLoop(TransformerModelLooped):
+    """Run the first and last blocks once, sharing the middle block across loops."""
+
+    def __init__(self, n_dims, n_positions, n_embd=128, n_layer=3, n_head=4,
+                 loop_func='z=f(x+z)', pred_type='regression'):
+        if n_layer != 3:
+            raise ValueError("gpt2_middle_loop requires model.n_layer = 3")
+        super().__init__(n_dims, n_positions, n_embd, n_layer, n_head, loop_func, pred_type)
+
+    def forward(self, xs, ys, n_loop_start, n_loops):
+        if not 0 <= n_loop_start < n_loops:
+            raise ValueError("Expected 0 <= n_loop_start < n_loops")
+
+        transformer = self._backbone.transformer
+        first, middle, last = transformer.h
+        embeds = self._read_in(self._combine(xs, ys))
+        positions = torch.arange(embeds.size(1), device=embeds.device)
+        inputs = first(transformer.drop(embeds + transformer.wpe(positions)))
+
+        # The first iteration receives the first block's output unchanged.
+        output = torch.zeros_like(inputs) if self.loop_func == 'z=f(x+z)' else torch.ones_like(inputs)
+        for idx in range(n_loops):
+            with torch.set_grad_enabled(torch.is_grad_enabled() and idx >= n_loop_start):
+                output = middle(self._inject(output, inputs))
+
+        # Keep the loop training interface, with a single supervised prediction.
+        prediction = self._read_out(transformer.ln_f(last(output)))[:, self.ind::self.freq]
+        return [prediction.squeeze(-1) if self._pred_type == 'regression' else prediction]

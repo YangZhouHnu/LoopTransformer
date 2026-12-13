@@ -1,496 +1,265 @@
-import os
-import sys
+"""Compare regression models on the same in-context examples and test points."""
+
+import random
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import torch
-import matplotlib.pyplot as plt
-
-
-# =========================================================
-# 1. 基础配置
-# =========================================================
-
-ROOT = Path(__file__).resolve().parents[1]
-
-sys.path.insert(0, str(ROOT / "scripts"))
+import yaml
 
 from models import build_model
 from tasks import get_task_sampler
 
 
+ROOT = Path(__file__).resolve().parents[1]
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-D = 20
-MAX_CONTEXT = 40
 N_PROMPTS = 1280
 BATCH_SIZE = 64
-
 MAX_LOOPS = 100
-
-LOOP_RIGHT_STEPS = 30
-
 N_BOOTSTRAP = 1000
 
-
+# 权重与训练时保存的 config.yaml 放在同一目录。
 BASELINE_CKPT = (
     ROOT / "results2/linear_regression_baseline/1209163612-LR_baseline-ffc7/model_99999.pt"
 )
-
 LOOP_CKPT = (
     ROOT / "results2/linear_regression_loop/1209221952-LR_loop_L1_ends{30}_T{15}-1d08/model_99999.pt"
 )
+# 仅用于线性回归。设为 None 可恢复原来的单层循环外推与上下文评估。
+MIDDLE_LOOP_CKPT = (
+    ROOT / "results2/linear_regression_middle_loop/1213102555-LR_middle_loop-65d6/model_99999.pt"
+)
 
 
-# =========================================================
-# 2. 构建并加载模型
-# =========================================================
-
-def make_config(family, n_layer):
-
-    return SimpleNamespace(
-        family=family,
-        n_dims=D,
-        n_positions=101,
-        n_embd=256,
-        n_layer=n_layer,
-        n_head=8,
-        pred_type="regression",
-        loop_func="z=f(x+z)",
-    )
+def read_config(checkpoint_path, *families):
+    path = checkpoint_path.with_name("config.yaml")
+    with path.open(encoding="utf-8") as f:
+        config = yaml.safe_load(f)
+    if config["model"]["family"] not in families:
+        raise ValueError(f"{path}: expected model.family in {families}")
+    return config
 
 
-def load_model(checkpoint_path, family, n_layer):
-
-    model = build_model(
-        make_config(family, n_layer)
-    ).to(DEVICE)
-
-    checkpoint = torch.load(
-        str(checkpoint_path),
-        map_location=DEVICE
-    )
-
-    if "model" in checkpoint:
-        state_dict = checkpoint["model"]
-
-    elif "model_state_dict" in checkpoint:
-        state_dict = checkpoint["model_state_dict"]
-
-    else:
-        state_dict = checkpoint
-
-    # 兼容 torch.compile 保存的参数前缀
+def load_model(checkpoint_path, config):
+    model = build_model(SimpleNamespace(**config["model"]))
+    checkpoint = torch.load(str(checkpoint_path), map_location="cpu")
+    state_dict = checkpoint.get("model", checkpoint.get("model_state_dict", checkpoint))
     state_dict = {
-        (k[len("_orig_mod."):]
-         if k.startswith("_orig_mod.") else k): v
-        for k, v in state_dict.items()
+        re.sub(r"^(?:(?:module|_orig_mod)\.)+", "", key): value
+        for key, value in state_dict.items()
     }
 
+    # PyTorch 1.x 保存显式因果掩码，2.x 的 SDPA 在注意力计算中生成该掩码。
+    for i, block in enumerate(model._backbone.transformer.h):
+        key = f"_backbone.transformer.h.{i}.attn.bias"
+        if block.attn.flash:
+            state_dict.pop(key, None)
+        else:
+            state_dict.setdefault(key, block.attn.bias)
+
     model.load_state_dict(state_dict)
-    model.eval()
-
-    print(
-        f"Loaded {family}: "
-        f"{sum(p.numel() for p in model.parameters()):,} parameters"
-    )
-
-    return model
+    print(f"Loaded {config['model']['family']}: {sum(p.numel() for p in model.parameters()):,} parameters")
+    return model.to(DEVICE).eval()
 
 
-# =========================================================
-# 3. 生成统一的测试数据
-# =========================================================
-
-def generate_test_data():
-
+def generate_test_data(task_name, n_dims, n_points, sparsity):
+    random.seed(456)
+    torch.manual_seed(456)
     sampler = get_task_sampler(
-        task_name="linear_regression",
+        task_name=task_name,
         batch_size=N_PROMPTS,
-        n_points=MAX_CONTEXT + 1,
-        n_dims=D,
-        n_dims_truncated=D,
+        n_points=n_points,
+        n_dims=n_dims,
+        n_dims_truncated=n_dims,
         device=torch.device("cpu"),
+        sparsity=sparsity,
     )
-
     task = sampler()
-
-    xs = task.xs.float()
-    ys = task.ys.float()
-
-    print("Test data:", xs.shape, ys.shape)
-
-    return xs, ys
+    print("Test data:", task.xs.shape, task.ys.shape)
+    return task.xs.float(), task.ys.float()
 
 
-# =========================================================
-# 4. 图一：Loop extrapolation
-# =========================================================
-
+@torch.no_grad()
 def evaluate_loop_extrapolation(model, xs, ys):
-
-    all_errors = []
-
-    with torch.no_grad():
-
-        for start in range(0, N_PROMPTS, BATCH_SIZE):
-
-            end = min(start + BATCH_SIZE, N_PROMPTS)
-
-            xb = xs[start:end].to(DEVICE)
-            yb = ys[start:end].to(DEVICE)
-
-            # 固定40个上下文样本 + 1个测试样本
-            pred_list = model(
-                xb,
-                yb,
-                0,
-                MAX_LOOPS
-            )
-
-            # 每次循环，只评估最后一个测试点
-            errors = torch.stack([
-                (pred[:, -1] - yb[:, -1]).square() / D
-                for pred in pred_list
-            ], dim=1)
-
-            all_errors.append(errors.cpu())
-
-    all_errors = torch.cat(all_errors, dim=0).numpy()
-
-    # [1280, 100] -> [100]
-    mean_errors = all_errors.mean(axis=0)
-
-    return mean_errors
-
-
-# =========================================================
-# 5. 图二：模型预测误差
-# =========================================================
-
-def evaluate_model_at_k(
-    model,
-    xs,
-    ys,
-    k,
-    is_looped=False,
-    n_loops=30,
-):
-
+    # 使用全部上下文，记录每一轮在最后一个测试点上的归一化平方误差。
     errors = []
-
-    with torch.no_grad():
-
-        for start in range(0, N_PROMPTS, BATCH_SIZE):
-
-            end = min(start + BATCH_SIZE, N_PROMPTS)
-
-            # 前 k 个上下文样本 + 固定测试样本
-            xb = torch.cat(
-                [
-                    xs[start:end, :k],
-                    xs[start:end, -1:]
-                ],
-                dim=1
-            ).to(DEVICE)
-
-            yb = torch.cat(
-                [
-                    ys[start:end, :k],
-                    ys[start:end, -1:]
-                ],
-                dim=1
-            ).to(DEVICE)
-
-            if is_looped:
-
-                pred_list = model(
-                    xb,
-                    yb,
-                    n_loops - 1,
-                    n_loops
-                )
-
-                pred = pred_list[-1][:, -1]
-
-            else:
-
-                pred = model(xb, yb)[:, -1]
-
-            target = yb[:, -1]
-
-            error = (pred - target).square() / D
-
-            errors.append(error.cpu())
-
-    return torch.cat(errors).numpy()
+    for xb, yb in zip(xs.split(BATCH_SIZE), ys.split(BATCH_SIZE)):
+        xb, yb = xb.to(DEVICE), yb.to(DEVICE)
+        predictions = model(xb, yb, 0, MAX_LOOPS)
+        pred = torch.stack([p[:, -1] for p in predictions], dim=1)
+        errors.append((pred - yb[:, -1:]).square().cpu())
+    return torch.cat(errors).mean(dim=0).numpy() / xs.size(-1)
 
 
-# =========================================================
-# 6. Least Squares 基准
-# =========================================================
+@torch.no_grad()
+def evaluate_model_at_k(model, xs, ys, k, n_loops=None):
+    # k 改变时保持测试点不变，所有模型共用完全相同的样本。
+    errors = []
+    for xb, yb in zip(xs.split(BATCH_SIZE), ys.split(BATCH_SIZE)):
+        xb = torch.cat([xb[:, :k], xb[:, -1:]], dim=1).to(DEVICE)
+        yb = torch.cat([yb[:, :k], yb[:, -1:]], dim=1).to(DEVICE)
+        if n_loops is None:
+            pred = model(xb, yb)
+        else:
+            pred = model(xb, yb, n_loops - 1, n_loops)[-1]
+        errors.append((pred[:, -1] - yb[:, -1]).square().cpu())
+    return torch.cat(errors).numpy() / xs.size(-1)
+
+
+def evaluate_nearest_neighbors(xs, ys, k):
+    # 与 Figures_ReLU2NN.ipynb 中的 3-NN 一致，样本不足时使用全部已有样本。
+    if k == 0:
+        pred = torch.zeros_like(ys[:, -1])
+    else:
+        distances = (xs[:, :k] - xs[:, -1:]).square().sum(dim=-1)
+        indices = distances.topk(min(k, 3), largest=False).indices
+        pred = ys[:, :k].gather(1, indices).mean(dim=1)
+    return (pred - ys[:, -1]).square().numpy() / xs.size(-1)
+
 
 def evaluate_least_squares(xs, ys, k):
-
     x_test = xs[:, -1:, :].to(DEVICE)
     y_test = ys[:, -1].to(DEVICE)
 
     if k == 0:
-
         pred = torch.zeros_like(y_test)
-
     else:
-
         X = xs[:, :k, :].to(DEVICE)
         y = ys[:, :k].to(DEVICE)
-
         # 最小范数最小二乘解
         w_hat = torch.linalg.pinv(X) @ y.unsqueeze(-1)
+        pred = torch.bmm(x_test, w_hat).flatten()
 
-        pred = torch.bmm(
-            x_test,
-            w_hat
-        ).squeeze(-1).squeeze(-1)
-
-    error = (pred - y_test).square() / D
-
+    error = (pred - y_test).square() / xs.size(-1)
     return error.cpu().numpy()
 
 
-# =========================================================
-# 7. Bootstrap 置信区间
-# =========================================================
-
 def bootstrap_ci(errors, seed=42):
-
     errors = np.asarray(errors)
-
     rng = np.random.RandomState(seed)
-
-    indices = rng.randint(
-        0,
-        len(errors),
-        size=(N_BOOTSTRAP, len(errors))
-    )
-
+    indices = rng.randint(0, len(errors), size=(N_BOOTSTRAP, len(errors)))
     bootstrap_means = errors[indices].mean(axis=1)
-
-    mean = errors.mean()
-
-    lower = np.percentile(bootstrap_means, 5)
-    upper = np.percentile(bootstrap_means, 95)
-
-    return mean, lower, upper
+    lower, upper = np.percentile(bootstrap_means, [5, 95])
+    return errors.mean(), lower, upper
 
 
-# =========================================================
-# 8. 绘制两张图
-# =========================================================
-
-def plot_results(loop_errors, right_results):
+def plot_results(loop_errors, right_results, task_name, n_loops, middle_loops=None):
+    import matplotlib.pyplot as plt
 
     plt.rcParams["font.family"] = "serif"
-
-    fig, axes = plt.subplots(
-        1, 2,
-        figsize=(10, 3.4)
-    )
-
-    # -------------------------
-    # Left: Loop extrapolation
-    # -------------------------
-
-    ax = axes[0]
-
-    iterations = np.arange(1, MAX_LOOPS + 1)
-
-    ax.plot(
-        iterations,
-        np.maximum(loop_errors, 1e-8),
-        color="#b20d3a",
-        linewidth=2,
-        label="Looped transformer"
-    )
-
-    ax.set_yscale("log")
-
-    ax.set_xlabel("loop iterations")
-    ax.set_ylabel("squared error")
-
-    ax.set_xlim(0, 100)
-    ax.set_ylim(7e-4, 1.2)
-
-    # -------------------------
-    # Right: In-context examples
-    # -------------------------
-
-    ax = axes[1]
-
-    colors = {
-        "Least squares": "#c9c9c9",
-        "Looped transformer": "#b20d3a",
-        "Transformer": "#4654b5",
-    }
+    is_relu = task_name == "relu_2nn_regression"
+    task_label = "ReLU 2NN" if is_relu else "Linear regression"
+    if loop_errors is None:
+        fig, right = plt.subplots(figsize=(7.5, 4.8))
+        output_path = ROOT / f"{task_name}_in_context_comparison.png"
+    else:
+        fig, (left, right) = plt.subplots(1, 2, figsize=(11, 4))
+        output_path = ROOT / ("figure2_relu_2nn.png" if is_relu else "figure2.png")
+        iterations = np.arange(1, len(loop_errors) + 1)
+        left.plot(iterations, np.maximum(loop_errors, 1e-8), color="#b20d3a", linewidth=2)
+        left.axvline(n_loops, color="#636363", linestyle=":", label=f"Training limit ({n_loops})")
+        if is_relu:
+            left.set_ylim(bottom=0)
+        else:
+            left.set_yscale("log")
+        left.set(title=f"{task_label} · Loop extrapolation", xlabel="Loop iterations",
+                 ylabel="Normalized squared error", xlim=(0, len(loop_errors)))
+        left.legend(loc="upper right")
 
     styles = {
-        "Least squares": "-",
-        "Looped transformer": "-",
-        "Transformer": "--",
+        "Least squares": ("#626262", ":"),
+        "3-Nearest Neighbors": ("#767676", "-"),
+        "Transformer": ("#4654b5", "--"),
+        "Looped Transformer": ("#b20d3a", "-"),
+        "Middle Loop Transformer": ("#00836b", "-."),
     }
-
-    contexts = np.arange(MAX_CONTEXT + 1)
-
+    labels = {"Looped Transformer": f"Looped Transformer ({n_loops} loops)"}
+    if middle_loops is not None:
+        labels["Middle Loop Transformer"] = f"Middle Loop Transformer ({middle_loops} loops)"
+    max_context = len(right_results["Transformer"]) - 1
+    contexts = np.arange(max_context + 1)
     for name, error_list in right_results.items():
-
         stats = np.array([
             bootstrap_ci(err, seed=42 + i)
             for i, err in enumerate(error_list)
         ])
+        mean, lower, upper = stats.T
+        color, style = styles[name]
+        right.plot(contexts, mean, color=color, linewidth=2, label=labels.get(name, name),
+                   linestyle=style)
+        right.fill_between(contexts, lower, upper, color=color, alpha=0.15)
 
-        mean = stats[:, 0]
-        lower = stats[:, 1]
-        upper = stats[:, 2]
+    right.set(title=f"{task_label} · In-context performance",
+              xlabel="In-context examples", ylabel="Normalized squared error",
+              xlim=(0, max_context), ylim=(0, None))
+    right.legend()
+    fig.tight_layout(pad=1.5, w_pad=3)
 
-        ax.plot(
-            contexts,
-            mean,
-            color=colors[name],
-            linestyle=styles[name],
-            linewidth=2,
-            label=name
-        )
-
-        ax.fill_between(
-            contexts,
-            lower,
-            upper,
-            color=colors[name],
-            alpha=0.15
-        )
-
-    ax.set_xlabel("in-context examples")
-    ax.set_ylabel("squared error")
-
-    ax.set_xlim(0, 40)
-    ax.set_ylim(0, 1.05)
-
-    # 统一图例
-    handles, labels = axes[1].get_legend_handles_labels()
-
-    fig.legend(
-        handles,
-        labels,
-        loc="center left",
-        bbox_to_anchor=(0.81, 0.5),
-        frameon=True
-    )
-
-    fig.subplots_adjust(
-        right=0.79,
-        wspace=0.32
-    )
-
-    output_path = ROOT / "figure2.png"
-
-    plt.savefig(
-        output_path,
-        dpi=300,
-        bbox_inches="tight"
-    )
-
+    fig.savefig(output_path, dpi=300)
     print("Figure saved:", output_path)
+    plt.close(fig)
 
-    plt.close()
-
-
-# =========================================================
-# 9. 主程序
-# =========================================================
 
 def main():
+    baseline = read_config(BASELINE_CKPT, "gpt2")
+    loop = read_config(LOOP_CKPT, "gpt2_loop")
+    training = loop["training"]
+    task_name = training["task_name"]
+    n_dims = loop["model"]["n_dims"]
+    n_points = training["curriculum"]["points"]["end"]
+    n_loops = training["curriculum"]["loops"]["end"]
+    sparsity = training.get("sparsity", 100)
+    middle = None
+    middle_loops = None
+    if task_name == "relu_2nn_regression":
+        if baseline["training"].get("sparsity", 100) != sparsity:
+            raise ValueError("ReLU checkpoints must use the same sparsity.")
+        reference_name, reference = "3-Nearest Neighbors", evaluate_nearest_neighbors
+    elif task_name == "linear_regression":
+        reference_name, reference = "Least squares", evaluate_least_squares
+        if MIDDLE_LOOP_CKPT is not None:
+            middle = read_config(MIDDLE_LOOP_CKPT, "gpt2_middle_loop")
+            middle_loops = middle["training"]["curriculum"]["loops"]["end"]
+    else:
+        raise ValueError(f"Unsupported task: {task_name}")
 
-    print("Device:", DEVICE)
+    checkpoints = {
+        "Transformer": (BASELINE_CKPT, baseline, None),
+        "Looped Transformer": (LOOP_CKPT, loop, n_loops),
+    }
+    if middle is not None:
+        checkpoints["Middle Loop Transformer"] = (MIDDLE_LOOP_CKPT, middle, middle_loops)
 
-    baseline_model = load_model(
-        BASELINE_CKPT,
-        family="gpt2",
-        n_layer=12
-    )
+    print(f"Device: {DEVICE}, task: {task_name}, max context: {n_points - 1}")
+    models = {}
+    for name, (path, config, loops) in checkpoints.items():
+        if (config["training"]["task_name"] != task_name or
+                config["model"]["n_dims"] != n_dims or
+                config["training"]["curriculum"]["points"]["end"] != n_points):
+            raise ValueError(f"{path}: task, input dimension and number of points must match {LOOP_CKPT}")
+        if loops is not None:
+            print(f"{name}: {loops} loops")
+        models[name] = (load_model(path, config), loops)
 
-    loop_model = load_model(
-        LOOP_CKPT,
-        family="gpt2_loop",
-        n_layer=1
-    )
+    xs, ys = generate_test_data(task_name, n_dims, n_points, sparsity)
 
-    # 生成一批统一的测试任务
-    xs, ys = generate_test_data()
-
-    # -------------------------
-    # Experiment 1
-    # -------------------------
-
-    print("\nEvaluating loop extrapolation...")
-
-    loop_errors = evaluate_loop_extrapolation(
-        loop_model,
-        xs,
-        ys
-    )
-
-    # -------------------------
-    # Experiment 2
-    # -------------------------
+    loop_errors = None
+    if middle is None:
+        print("\nEvaluating loop extrapolation...")
+        loop_errors = evaluate_loop_extrapolation(models["Looped Transformer"][0], xs, ys)
 
     print("\nEvaluating in-context performance...")
+    results = {name: [] for name in (reference_name, *models)}
+    for k in range(n_points):
+        print(f"Evaluating context size: {k}/{n_points - 1}")
+        results[reference_name].append(reference(xs, ys, k))
+        for name, (model, loops) in models.items():
+            results[name].append(evaluate_model_at_k(model, xs, ys, k, loops))
 
-    right_results = {
-        "Least squares": [],
-        "Looped transformer": [],
-        "Transformer": [],
-    }
-
-    for k in range(MAX_CONTEXT + 1):
-
-        print(f"Evaluating context size: {k}")
-
-        # Least Squares
-        ls_error = evaluate_least_squares(
-            xs, ys, k
-        )
-
-        # Looped Transformer
-        loop_error = evaluate_model_at_k(
-            loop_model,
-            xs,
-            ys,
-            k,
-            is_looped=True,
-            n_loops=LOOP_RIGHT_STEPS
-        )
-
-        # Standard Transformer
-        baseline_error = evaluate_model_at_k(
-            baseline_model,
-            xs,
-            ys,
-            k,
-            is_looped=False
-        )
-
-        right_results["Least squares"].append(ls_error)
-        right_results["Looped transformer"].append(loop_error)
-        right_results["Transformer"].append(baseline_error)
-
-    # -------------------------
-    # Plot
-    # -------------------------
-
-    plot_results(
-        loop_errors,
-        right_results
-    )
+    plot_results(loop_errors, results, task_name, n_loops, middle_loops)
 
 
 if __name__ == "__main__":

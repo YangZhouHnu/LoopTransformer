@@ -46,7 +46,7 @@ def train_step(args, curriculum, model, xs, ys, optimizer, ctx, scaler):
             y_pred = model(xs, ys, add_inputs_embeds=args.training.add_inputs_embeds)  # [B, n]
             # list of [B, n], length K + 1, get rid of the 0-th one
             loss = (ys - y_pred).square().mean()  # auto on both K and n (number of in context samples)
-    elif args.model.family in ['gpt2_loop']:
+    elif args.model.family in ['gpt2_loop', 'gpt2_middle_loop']:
         n_loops = curriculum.n_loops  # K
         if ctx is not None:
             with ctx:
@@ -192,7 +192,7 @@ def main(args, device):
                         xs, ys = batch['x'].to(device), batch['y'].to(device)
                         if args.model.family in ['gpt2', 'gpt2_tying']:
                             output = model(xs, ys, add_inputs_embeds=args.training.add_inputs_embeds)
-                        elif args.model.family in ['gpt2_loop']:
+                        elif args.model.family in ['gpt2_loop', 'gpt2_middle_loop']:
                             n_loops = curriculum.n_loops  # K
                             y_pred_list = model(xs, ys, 0, n_loops)
                             output = y_pred_list[-1]  # [B, n]
